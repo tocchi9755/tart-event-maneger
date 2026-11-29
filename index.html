@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="タルト販売管理">
 <link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="apple-touch-icon.png">
-<title>峠のチーズタルト｜イベント販売管理 V11.2</title>
+<title>峠のチーズタルト｜イベント販売管理 V11.3</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f4f6;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP",sans-serif}
 header{background:#111827;color:#fff;padding:14px 14px 12px;position:sticky;top:0;z-index:20}h1{font-size:17px;margin:0 0 3px}.sub{font-size:12px;opacity:.8}
@@ -69,7 +69,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:7px 4px;b
 <script src="./firebase-config.js"></script>
 <script>
 /*
-  タルト販売管理 v11.2（初回同期のPC優先移行・保存確認表示）
+  タルト販売管理 v11.3（3者比較によるクラウド統合・キャッシュ更新対策）
   タルト販売管理 v11.0（柔軟な商品・集計・表示設定）
   - Firebaseの既存保存先・既存KEYを維持
   - 初回のクラウド移行は最初に開いたPCの端末データを優先し、移行後はクラウドを優先
@@ -162,6 +162,8 @@ function normalizeDb(){
 normalizeDb();
 let cloudUser=null, cloudReady=false, cloudRef=null, cloudApplying=false;
 let cloudDirtyRevision=0, cloudLastSyncedRevision=0, cloudWriteRunning=false, cloudListenerRef=null;
+// 最後に確認したクラウド状態。端末側の変更とクラウド側の変更を3者比較する基準にする。
+let cloudBaseSnapshot=null;
 const localSave=()=>{
   try{localStorage.setItem(KEY,JSON.stringify(db));}
   catch(err){setCloudStatus("⚠ 端末保存エラー：空き容量を確認してください", "clouderr"); throw err;}
@@ -192,32 +194,81 @@ function decodeCloudKeys(value){
   });
   return out;
 }
-function mergeCloudData(remote, local, preferLocal=true){
+function syncEqual(a,b){
+  if(a===b)return true;
+  if(a===undefined||b===undefined)return false;
+  try{return JSON.stringify(a)===JSON.stringify(b)}catch(e){return false;}
+}
+function syncArrayKey(v){
+  if(v&&typeof v==="object"){
+    if(v.id!==undefined&&v.id!==null)return "id:"+String(v.id);
+    if(v.productId!==undefined&&v.productId!==null)return "productId:"+String(v.productId);
+    return null;
+  }
+  if(typeof v==="string"||typeof v==="number")return typeof v+":"+String(v);
+  return null;
+}
+// 3者マージ：基準時点から片側だけが変更した項目はその変更を採用。
+// 両端末で別々に追加した会計・在庫移動はIDで統合し、同じ項目の競合は端末側を優先する。
+function mergeThreeWay(base, local, remote){
+  if(syncEqual(local,base))return clone(remote);
+  if(syncEqual(remote,base))return clone(local);
+  if(syncEqual(local,remote))return clone(local);
+  if(Array.isArray(local)&&Array.isArray(remote)&&(Array.isArray(base)||base===undefined)){
+    base=Array.isArray(base)?base:[];
+    const all=[...base,...local,...remote];
+    const keyed=all.every(v=>syncArrayKey(v)!==null);
+    if(keyed){
+      const bm=new Map(base.map(v=>[syncArrayKey(v),v]));
+      const lm=new Map(local.map(v=>[syncArrayKey(v),v]));
+      const rm=new Map(remote.map(v=>[syncArrayKey(v),v]));
+      const keys=[...new Set([...remote.map(syncArrayKey),...local.map(syncArrayKey),...base.map(syncArrayKey)])];
+      const out=[];
+      for(const k of keys){
+        const v=mergeThreeWay(bm.get(k),lm.get(k),rm.get(k));
+        if(v!==undefined)out.push(v);
+      }
+      return out;
+    }
+    // 配列に安定IDがない場合、変更側の配列を採用する（無理な重複連結をしない）。
+    return clone(local);
+  }
+  if(local&&remote&&typeof local==="object"&&typeof remote==="object"&&(base===undefined||(base&&typeof base==="object"&&!Array.isArray(base)))&&!Array.isArray(local)&&!Array.isArray(remote)){
+    base=base&&typeof base==="object"?base:{};
+    const out={};
+    const keys=new Set([...Object.keys(base),...Object.keys(local),...Object.keys(remote)]);
+    for(const k of keys){
+      const v=mergeThreeWay(base[k],local[k],remote[k]);
+      if(v!==undefined)out[k]=v;
+    }
+    return out;
+  }
+  // 同じ単一項目を両端末が別の値に変更した場合は、保存を開始した端末側を採用。
+  return clone(local);
+}
+function mergeCloudData(remote, local, preferLocal=true, base=null){
   const r=remote&&typeof remote==="object"?remote:{};
   const l=local&&typeof local==="object"?local:{};
+  if(base&&typeof base==="object"){
+    const merged=mergeThreeWay(base,l,r)||{};
+    // 削除記録は両端末の記録を残し、削除済みイベントを復活させない。
+    merged.deletedEvents={...(r.deletedEvents||{}),...(l.deletedEvents||{}),...(merged.deletedEvents||{})};
+    merged.manualBackups={...(r.manualBackups||{}),...(l.manualBackups||{}),...(merged.manualBackups||{})};
+    merged.manualDeleted={...(r.manualDeleted||{}),...(l.manualDeleted||{}),...(merged.manualDeleted||{})};
+    merged.events=(merged.events||[]).filter(ev=>ev&&!merged.deletedEvents?.[ev.id]);
+    return merged;
+  }
+  // 初回移行時だけ従来のPC優先ルールを維持する。
   const deleted={...(r.deletedEvents||{}),...(l.deletedEvents||{})};
   const byId=new Map();
-  const add=(ev,prefer)=>{
-    if(!ev||typeof ev!=="object"||!ev.id||deleted[ev.id])return;
-    const old=byId.get(String(ev.id));
-    if(!old||prefer)byId.set(String(ev.id),ev);
-  };
-  (r.events||[]).forEach(ev=>add(ev,false));
-  (l.events||[]).forEach(ev=>add(ev,preferLocal));
+  const add=(ev,prefer)=>{if(!ev||typeof ev!=="object"||!ev.id||deleted[ev.id])return;const old=byId.get(String(ev.id));if(!old||prefer)byId.set(String(ev.id),ev);};
+  (r.events||[]).forEach(ev=>add(ev,false));(l.events||[]).forEach(ev=>add(ev,preferLocal));
   const merged={...r,...l,events:Array.from(byId.values()),deletedEvents:deleted};
-  // 商品・スタッフ・支払方法は、設定が多く揃っている側を採用する。
-  // 今回のように片方の端末だけ設定が欠けている場合、少ない側で上書きされない。
   const chosen={};
-  ["products","staff","payments"].forEach(k=>{
-    const ra=Array.isArray(r[k])?r[k]:[], la=Array.isArray(l[k])?l[k]:[];
-    chosen[k]=(la.length>ra.length)?la:(ra.length>la.length)?ra:(preferLocal?la:ra);
-    merged[k]=chosen[k];
-  });
-  // 商品並び順は採用した商品マスター側に合わせる。
+  ["products","staff","payments"].forEach(k=>{const ra=Array.isArray(r[k])?r[k]:[],la=Array.isArray(l[k])?l[k]:[];chosen[k]=(la.length>ra.length)?la:(ra.length>la.length)?ra:(preferLocal?la:ra);merged[k]=chosen[k];});
   const productSource=chosen.products===l.products?l:r;
   if(Array.isArray(productSource.productOrder))merged.productOrder=productSource.productOrder;
   else if(Array.isArray(l.productOrder)&&preferLocal)merged.productOrder=l.productOrder;
-  // 手動バックアップは両端末の記録を統合し、既存分を片側だけで消さない。
   merged.manualBackups={...(r.manualBackups||{}),...(l.manualBackups||{})};
   merged.manualDeleted={...(r.manualDeleted||{}),...(l.manualDeleted||{})};
   merged.viewPrefs=preferLocal?(l.viewPrefs||r.viewPrefs):(r.viewPrefs||l.viewPrefs);
@@ -242,7 +293,7 @@ function flushCloudSave(revision){
       setCloudStatus("⚠ クラウド応答待ち：保存処理が完了していません。端末内データは保持されています（通信・Firebase権限を確認）","clouderr");
     }
   },12000);
-  ref.transaction(current=>encodeCloudKeys(mergeCloudData(decodeCloudKeys(current),localSnapshot,true)),undefined,false)
+  ref.transaction(current=>encodeCloudKeys(mergeCloudData(decodeCloudKeys(current),localSnapshot,true,cloudBaseSnapshot)),undefined,false)
     .then(result=>{
       if(!result.committed){
         setCloudStatus("⚠ クラウド保存が確定しませんでした。端末内データは保持されています。","clouderr");
@@ -250,14 +301,15 @@ function flushCloudSave(revision){
       }
       if(ref!==cloudRef)return;
       const latest=decodeCloudKeys(result.snapshot?.val());
+      if(latest)cloudBaseSnapshot=clone(latest);
       if(latest&&revision===cloudDirtyRevision){
         cloudApplying=true;
-        db=mergeCloudData(latest,db,false);
+        db=mergeCloudData(latest,db,false,latest);
         normalizeDb();
         localSave();
         cloudApplying=false;
         cloudLastSyncedRevision=revision;
-        setCloudStatus("☁ クラウド保存確認済み："+(cloudUser?.email||"接続済み"),"cloudok");
+        setCloudStatus("☁ クラウド書込完了："+(cloudUser?.email||"接続済み"),"cloudok");
         render();
       }
     })
@@ -318,7 +370,7 @@ function cloudInit(){
     if(!firebase.apps?.length)firebase.initializeApp(cfg);
     firebase.auth().onAuthStateChanged(user=>{
       if(cloudListenerRef){cloudListenerRef.off("value");cloudListenerRef=null;}
-      cloudUser=user||null; cloudReady=false; cloudRef=null;
+      cloudUser=user||null; cloudReady=false; cloudRef=null; cloudBaseSnapshot=null;
       if(!user){
         setCloudStatus("☁ 未ログイン（端末内データを表示中）","cloudwarn");
         render(); return;
@@ -334,7 +386,8 @@ function cloudInit(){
         // _syncMeta.bootstrapAt はFirebase上に保存されるため、次にiPhoneを開いたときは
         // クラウド側を正として読み込み、古い端末データで戻さない。
         const firstBootstrap=!remote || !remote._syncMeta || !remote._syncMeta.bootstrapAt;
-        if(remote){db=mergeCloudData(remote,db,firstBootstrap);normalizeDb();normalizeAllGroupNumbers();}
+        cloudBaseSnapshot=remote?clone(remote):{};
+        if(remote){db=mergeCloudData(remote,db,firstBootstrap,firstBootstrap?null:db);normalizeDb();normalizeAllGroupNumbers();}
         db._syncMeta={...(remote?remote._syncMeta||{}:{}),...(db._syncMeta||{})};
         if(firstBootstrap)db._syncMeta.bootstrapAt=new Date().toISOString();
         localSave();
@@ -351,7 +404,8 @@ function cloudInit(){
           if(cloudDirtyRevision>cloudLastSyncedRevision)return;
           cloudApplying=true;
           try{
-            db=mergeCloudData(value,db,false);
+            db=mergeCloudData(value,db,false,cloudBaseSnapshot||{});
+            cloudBaseSnapshot=clone(value);
             normalizeDb();
             const groupChanged=normalizeAllGroupNumbers();
             localSave();
@@ -574,7 +628,7 @@ function recordLoss(x,d,pid,n,type){
   const fromShow=Math.min(num(s.show),n);s.show-=fromShow;s.store-=n-fromShow;
   const bucket=type==="takeback"?(x.takeBackByDay[d]||(x.takeBackByDay[d]={})):(x.wasteByDay[d]||(x.wasteByDay[d]={}));
   bucket[pid]=num(bucket[pid])+n;
-  x.stockMoves=x.stockMoves||[];x.stockMoves.push({id:Date.now()+Math.random(),productId:pid,qty:n,type,day:d,timestamp:new Date().toISOString()});
+  x.stockMoves=x.stockMoves||[];x.stockMoves.push({id:makeId("sm_"),productId:pid,qty:n,type,day:d,timestamp:new Date().toISOString()});
   return true;
 }
 function editLoss(type,pid){
@@ -791,7 +845,7 @@ function transferToShow(pid){
   pushUndo(x,`${p?.name||"商品"}をストッカーからショーケースへ${n}個移動`);
   s.store-=n;s.show+=n;
   x.stockMoves=x.stockMoves||[];
-  x.stockMoves.push({id:Date.now()+Math.random(),productId:pid,qty:n,type:"store_to_show",timestamp:new Date().toISOString()});
+  x.stockMoves.push({id:makeId("sm_"),productId:pid,qty:n,type:"store_to_show",timestamp:new Date().toISOString()});
   save();render();toast(`${p?.name||"商品"} ${n}個をショーケースへ移動しました`);
 }
 function transferToStock(pid){
@@ -807,7 +861,7 @@ function transferToStock(pid){
   pushUndo(x,`${p?.name||"商品"}をショーケースからストッカーへ${n}個移動`);
   s.show-=n;s.store+=n;
   x.stockMoves=x.stockMoves||[];
-  x.stockMoves.push({id:Date.now()+Math.random(),productId:pid,qty:n,type:"show_to_store",timestamp:new Date().toISOString()});
+  x.stockMoves.push({id:makeId("sm_"),productId:pid,qty:n,type:"show_to_store",timestamp:new Date().toISOString()});
   save();render();toast(`${p?.name||"商品"} ${n}個をストッカーへ戻しました`);
 }
 
@@ -915,7 +969,7 @@ function cancelCart(){
 
 function createTransaction(x,d,items,pay){
   const now=new Date();
-  const t={id:Date.now()+Math.floor(Math.random()*1000),groupNo:nextGroupNo(x,d),timestamp:now.toISOString(),day:d,
+  const t={id:makeId("tx_"),groupNo:nextGroupNo(x,d),timestamp:now.toISOString(),day:d,
     items:items.map(i=>({...i})),total:items.reduce((s,i)=>s+i.qty*i.price,0),payment:pay,status:"completed"};
   x.transactions.push(t);return t;
 }
@@ -1038,7 +1092,7 @@ function inventory(x){
   ${plist.map(p=>{const q=m[p.id]||{in:0,add:0,show:0,store:0,sold:0,totalIn:0,remaining:0};return `<div class="card stockcard ${p.active===false?'disabled-line':''}"><div class="between"><h3>${esc(p.name)}</h3><span class="stocktotal">${q.remaining}個</span></div><div class="grid"><div><label>初回搬入（ショーケースへ）</label><input id="in_${p.id}" type="number" min="0" value="${q.in}" ${x.eventClosed?'disabled':''}></div><div><label>今回の追加搬入（ストッカーへ）</label><input id="add_${p.id}" type="number" min="0" value="0" ${x.eventClosed||x.closed?.[selectedDay(x)]?'disabled':''}><small class="muted">本日の追加済み：${num(x.addByDay?.[selectedDay(x)]?.[p.id])}個</small></div><div><label>ショーケース</label><input type="number" value="${q.show}" readonly></div><div><label>ストッカー</label><input type="number" value="${q.store}" readonly></div></div><div class="between" style="margin-top:8px"><span class="muted">販売済み：${q.sold}個 ／ 総搬入：${q.totalIn}個</span><div class="row" style="flex-wrap:wrap"><button class="primary" ${x.eventClosed?'disabled':''} onclick="transferToShow('${p.id}')">ストッカー → ショーケース</button><button class="soft" ${x.eventClosed?'disabled':''} onclick="transferToStock('${p.id}')">ショーケース → ストッカー</button><button class="warn" ${x.eventClosed?'disabled':''} onclick="editLoss('takeback','${p.id}')">会社へ持ち帰り</button><button class="bad" ${x.eventClosed?'disabled':''} onclick="editLoss('waste','${p.id}')">廃棄</button></div></div></div>`;}).join('')}
   <div class="card"><div class="row" style="margin-bottom:8px">${undoButton()}<button class="soft" onclick="render()">表示を更新</button></div><button class="primary" style="width:100%;padding:14px" ${x.eventClosed?'disabled':''} onclick="saveAllStock()">💾 搬入数をすべて保存</button></div>`;
 }
-function saveAllStock(){const x=e();if(!x)return;if(x.eventClosed)return alert("締め済みイベントは在庫を変更できません。");const d=selectedDay(x);if(x.closed?.[d])return alert(`${d}は締め済みのため搬入できません。`);x.stock=x.stock||[];x.stockMoves=x.stockMoves||[];x.addByDay=x.addByDay||{};x.addByDay[d]=x.addByDay[d]||{};const m=stockMap(x),changes=[];for(const p of eventProducts(x,true)){const old=m[p.id]||{in:0,add:0,show:0,store:0},ni=num(document.getElementById("in_"+p.id)?.value),na=num(document.getElementById("add_"+p.id)?.value),di=ni-old.in;if(di<0&&old.show<(-di))return alert(`${p.name}の初回搬入数を減らせません。現在のショーケース在庫が不足します。`);changes.push({p,ni,na,di});}const changed=changes.some(c=>c.di!==0||c.na>0);if(!changed)return toast("搬入数に変更はありません");pushUndo(x,"搬入数を変更");for(const c of changes){const s=ensureStock(x,c.p.id);if(c.di!==0)s.show+=c.di;if(c.na>0){s.store+=c.na;s.add=num(s.add)+c.na;x.addByDay[d][c.p.id]=num(x.addByDay[d][c.p.id])+c.na;x.stockMoves.push({id:Date.now()+Math.random(),productId:c.p.id,qty:c.na,type:"additional_delivery",day:d,timestamp:new Date().toISOString()});}s.in=c.ni;}save();render();toast(`${d}の追加搬入を保存しました`);}
+function saveAllStock(){const x=e();if(!x)return;if(x.eventClosed)return alert("締め済みイベントは在庫を変更できません。");const d=selectedDay(x);if(x.closed?.[d])return alert(`${d}は締め済みのため搬入できません。`);x.stock=x.stock||[];x.stockMoves=x.stockMoves||[];x.addByDay=x.addByDay||{};x.addByDay[d]=x.addByDay[d]||{};const m=stockMap(x),changes=[];for(const p of eventProducts(x,true)){const old=m[p.id]||{in:0,add:0,show:0,store:0},ni=num(document.getElementById("in_"+p.id)?.value),na=num(document.getElementById("add_"+p.id)?.value),di=ni-old.in;if(di<0&&old.show<(-di))return alert(`${p.name}の初回搬入数を減らせません。現在のショーケース在庫が不足します。`);changes.push({p,ni,na,di});}const changed=changes.some(c=>c.di!==0||c.na>0);if(!changed)return toast("搬入数に変更はありません");pushUndo(x,"搬入数を変更");for(const c of changes){const s=ensureStock(x,c.p.id);if(c.di!==0)s.show+=c.di;if(c.na>0){s.store+=c.na;s.add=num(s.add)+c.na;x.addByDay[d][c.p.id]=num(x.addByDay[d][c.p.id])+c.na;x.stockMoves.push({id:makeId("sm_"),productId:c.p.id,qty:c.na,type:"additional_delivery",day:d,timestamp:new Date().toISOString()});}s.in=c.ni;}save();render();toast(`${d}の追加搬入を保存しました`);}
 function payTotals(x,d){const m={};paymentListForEvent(x).forEach(p=>m[p]=0);transactions(x,d).forEach(t=>m[t.payment]=(m[t.payment]||0)+Number(t.total||0));return m;}
 function staffForDay(x,d){
   const raw=x?.staffByDay?.[d];
@@ -1321,6 +1375,6 @@ function printDaily(d){
 function printSummary(){const x=e(),app=document.getElementById("app"),old=app.innerHTML,m=eventMetrics(x),prefs=ensureViewPrefs();let days=m.days.slice();if(prefs.summaryDaySort==='sales-desc')days.sort((a,b)=>b.sales-a.sales);else if(prefs.summaryDaySort==='qty-desc')days.sort((a,b)=>b.qty-a.qty);app.innerHTML=`<div class="printarea"><h1>${esc(x.name)} イベント集計</h1><p>${x.start} ～ ${x.end}</p><h2>総売上：${yen(m.total)}</h2><h2>手数料・経費：${yen(m.fee)}</h2><h2>利益：${yen(m.profit)}</h2>${days.map(d=>`<p>${d.day}　売上 ${yen(d.sales)}　${d.qty}個　${d.groups}組</p>`).join("")}</div>`;window.print();app.innerHTML=old;}
 
 
-if("serviceWorker"in navigator)navigator.serviceWorker.register("./sw.js").catch(()=>{});
+if("serviceWorker"in navigator)navigator.serviceWorker.register("./sw.js",{updateViaCache:"none"}).catch(()=>{});
 cloudInit();
 </script></body></html>
