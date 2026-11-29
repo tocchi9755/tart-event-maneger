@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="タルト販売管理">
 <link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="apple-touch-icon.png">
-<title>峠のチーズタルト｜イベント販売管理 V11.3</title>
+<title>峠のチーズタルト｜イベント販売管理 V11.4</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f4f6;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP",sans-serif}
 header{background:#111827;color:#fff;padding:14px 14px 12px;position:sticky;top:0;z-index:20}h1{font-size:17px;margin:0 0 3px}.sub{font-size:12px;opacity:.8}
@@ -69,7 +69,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:7px 4px;b
 <script src="./firebase-config.js"></script>
 <script>
 /*
-  タルト販売管理 v11.3（3者比較によるクラウド統合・キャッシュ更新対策）
+  タルト販売管理 v11.4（クラウド接続・保存診断）
   タルト販売管理 v11.0（柔軟な商品・集計・表示設定）
   - Firebaseの既存保存先・既存KEYを維持
   - 初回のクラウド移行は最初に開いたPCの端末データを優先し、移行後はクラウドを優先
@@ -160,7 +160,7 @@ function normalizeDb(){
   db.productOrder=normalizeOrder(db.productOrder,db.products);
 }
 normalizeDb();
-let cloudUser=null, cloudReady=false, cloudRef=null, cloudApplying=false;
+let cloudUser=null, cloudReady=false, cloudRef=null, cloudApplying=false, cloudConnectionRef=null, cloudConnectionState="未確認";
 let cloudDirtyRevision=0, cloudLastSyncedRevision=0, cloudWriteRunning=false, cloudListenerRef=null;
 // 最後に確認したクラウド状態。端末側の変更とクラウド側の変更を3者比較する基準にする。
 let cloudBaseSnapshot=null;
@@ -288,12 +288,20 @@ function flushCloudSave(revision){
   const localSnapshot=clone(db);
   // Firebaseのtransactionがネットワーク待ちで長時間返らない場合も、
   // 端末内データを保持したまま画面に状況を表示する。
+  let transactionAttempts=0;
+  const startedAt=Date.now();
   const waitNotice=setTimeout(()=>{
     if(ref===cloudRef && cloudWriteRunning){
-      setCloudStatus("⚠ クラウド応答待ち：保存処理が完了していません。端末内データは保持されています（通信・Firebase権限を確認）","clouderr");
+      const elapsed=Math.round((Date.now()-startedAt)/1000);
+      const detail=cloudConnectionState==="接続中" ? "Firebase通信は接続中ですが、書込応答がありません" : "Firebase通信が未接続です";
+      setCloudStatus(`⚠ 保存応答待ち（${elapsed}秒）：${detail}。試行回数 ${transactionAttempts}回。端末内データは保持されています。`,"clouderr");
+      console.warn("[TART CLOUD] transaction pending",{elapsed,connection:cloudConnectionState,attempts:transactionAttempts,path:ref.toString()});
     }
   },12000);
-  ref.transaction(current=>encodeCloudKeys(mergeCloudData(decodeCloudKeys(current),localSnapshot,true,cloudBaseSnapshot)),undefined,false)
+  ref.transaction(current=>{
+    transactionAttempts++;
+    return encodeCloudKeys(mergeCloudData(decodeCloudKeys(current),localSnapshot,true,cloudBaseSnapshot));
+  },undefined,false)
     .then(result=>{
       if(!result.committed){
         setCloudStatus("⚠ クラウド保存が確定しませんでした。端末内データは保持されています。","clouderr");
@@ -313,7 +321,10 @@ function flushCloudSave(revision){
         render();
       }
     })
-    .catch(err=>setCloudStatus("⚠ 同期エラー："+(err?.message||err),"clouderr"))
+    .catch(err=>{
+      console.error("[TART CLOUD] transaction failed",{code:err?.code||"unknown",message:err?.message||String(err),connection:cloudConnectionState,attempts:transactionAttempts});
+      setCloudStatus("⚠ Firebase書込エラー［"+(err?.code||"原因コードなし")+"］："+(err?.message||String(err))+"（端末内データは保持）","clouderr");
+    })
     .finally(()=>{
       clearTimeout(waitNotice);
       cloudWriteRunning=false;
@@ -370,13 +381,26 @@ function cloudInit(){
     if(!firebase.apps?.length)firebase.initializeApp(cfg);
     firebase.auth().onAuthStateChanged(user=>{
       if(cloudListenerRef){cloudListenerRef.off("value");cloudListenerRef=null;}
-      cloudUser=user||null; cloudReady=false; cloudRef=null; cloudBaseSnapshot=null;
+      if(cloudConnectionRef){cloudConnectionRef.off("value");cloudConnectionRef=null;}
+      cloudUser=user||null; cloudReady=false; cloudRef=null; cloudBaseSnapshot=null; cloudConnectionState="未確認";
       if(!user){
         setCloudStatus("☁ 未ログイン（端末内データを表示中）","cloudwarn");
         render(); return;
       }
       const ref=firebase.database().ref("users/"+user.uid+"/app");
       cloudRef=ref;
+      // Firebaseの公式接続状態を別経路で監視し、書込待ちと通信断を区別する。
+      cloudConnectionRef=firebase.database().ref(".info/connected");
+      cloudConnectionRef.on("value",snap=>{
+        cloudConnectionState=snap.val()===true?"接続中":"未接続";
+        console.info("[TART CLOUD] connection",cloudConnectionState);
+        if(cloudReady && !cloudWriteRunning){
+          setCloudStatus(cloudConnectionState==="接続中"?"☁ Firebase通信接続中・同期待機":"⚠ Firebase通信未接続（端末内データは保持）",cloudConnectionState==="接続中"?"cloudok":"clouderr");
+        }
+      },err=>{
+        cloudConnectionState="状態取得失敗";
+        console.error("[TART CLOUD] connection monitor failed",err);
+      });
       setCloudStatus("☁ クラウド接続を確認中…");
       const timeout=new Promise((_,reject)=>setTimeout(()=>reject(new Error("Firebaseの読み込みが15秒以内に完了しません。通信またはデータベース設定を確認してください。")),15000));
       Promise.race([ref.once("value"),timeout]).then(snap=>{
