@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="タルト販売管理">
 <link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="apple-touch-icon.png">
-<title>峠のチーズタルト｜イベント販売管理 V11.4</title>
+<title>峠のチーズタルト｜イベント販売管理 V11.5</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f4f6;color:#111827;font-family:-apple-system,BlinkMacSystemFont,"Noto Sans JP",sans-serif}
 header{background:#111827;color:#fff;padding:14px 14px 12px;position:sticky;top:0;z-index:20}h1{font-size:17px;margin:0 0 3px}.sub{font-size:12px;opacity:.8}
@@ -69,7 +69,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:7px 4px;b
 <script src="./firebase-config.js"></script>
 <script>
 /*
-  タルト販売管理 v11.4（クラウド接続・保存診断）
+  タルト販売管理 v11.5（同期マージ修正・保存診断）
   タルト販売管理 v11.0（柔軟な商品・集計・表示設定）
   - Firebaseの既存保存先・既存KEYを維持
   - 初回のクラウド移行は最初に開いたPCの端末データを優先し、移行後はクラウドを優先
@@ -88,7 +88,7 @@ const MANUAL_BACKUP_KEY=KEY+"_manual_backup_v1";
 const base=[
   ["plain","プレーン",400],["double","Wチーズ",400],["choco","チョコレート",400],
   ["has","ハスカップ",400],["sea","シーベリー",400],["blue","ブルーベリー",400],
-  ["white","白いガトーショコラ",450]
+  ["white","白いガトーショコラ",500]
 ];
 
 const APP_SCHEMA_VERSION=11;
@@ -507,7 +507,9 @@ const e=()=>db.events.find(x=>x.id===location.hash.slice(1))||db.events[0];
 const yen=n=>"¥"+Math.round(n||0).toLocaleString();
 const esc=s=>String(s??"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
 const num=v=>Math.max(0,Math.floor(Number(v)||0));
-const clone=v=>JSON.parse(JSON.stringify(v));
+// undefined はJSON.stringifyで文字列化できないため、そのまま返す。
+// mergeThreeWayが片側に存在しない項目を比較するときの例外を防ぐ。
+const clone=v=>v===undefined?undefined:(v===null||typeof v!=="object")?v:JSON.parse(JSON.stringify(v));
 function ensureViewPrefs(){db.viewPrefs={...DEFAULT_VIEW_PREFS,...(db.viewPrefs||{})};return db.viewPrefs;}
 function normalizeOrder(order,items){
   const ids=items.map(x=>x.id).filter(Boolean),seen=new Set(),out=[];
@@ -1352,7 +1354,7 @@ function executeReset(){
 }
 
 function resetAll(){openResetPanel();}
-function backup(){const payload={format:"tart-event-manager",schemaVersion:APP_SCHEMA_VERSION,backupAt:new Date().toISOString(),data:db};const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:"application/json"}));a.download="tart-event-backup-v11-"+jpToday()+".json";a.click();}
+function backup(){const payload={format:"tart-event-manager",schemaVersion:APP_SCHEMA_VERSION,backupAt:new Date().toISOString(),data:db};const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:"application/json"}));a.download="tart-event-backup-v11-5-"+jpToday()+".json";a.click();}
 function restore(i){const f=i.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{try{let v=JSON.parse(r.result);if(v?.data?.events&&v?.data?.products)v=v.data;if(!v||typeof v!=="object"||!Array.isArray(v.events)||!Array.isArray(v.products))throw new Error("形式不正");if(!confirm("バックアップの内容で現在のデータを上書きします。\n\n現在のデータは失われます。先に現在のバックアップを保存しましたか？"))return;db=v;normalizeDb();save();render();alert("復元しました")}catch(_){alert("読み込めないバックアップです。タルト販売管理から保存したJSONを選択してください。")}};r.readAsText(f)}
 function diagnoseData(){
   const issues=[],warnings=[];
